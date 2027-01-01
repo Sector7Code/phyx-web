@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="robots" content="noindex, nofollow" />
+<meta name="theme-color" content="#ffffff" />
+<link rel="icon" href="favicon.png" type="image/png" />
+<link rel="manifest" href="manifest.webmanifest" />
+<link rel="apple-touch-icon" href="icons/icon-180.png" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-title" content="PhyX" />
+<title>PhyX</title>
+<style>
+* { box-sizing: border-box }
+body { margin: 0; min-height: 100vh; min-height: 100dvh; display: grid; place-items: center; padding: 20px; background: #f4f7fb; color: #17233c; font: 17px/1.45 system-ui, sans-serif }
+main { width: 100%; max-width: 420px; text-align: center }
+img { width: 88px; height: 88px; border-radius: 22px }
+h1 { margin: 14px 0 18px; font-size: 28px }
+textarea { width: 100%; margin-top: 22px; padding: 14px; border: 2px solid #d5dfee; border-radius: 16px; background: #fff; color: inherit; font: 14px/1.4 ui-monospace, monospace; resize: none; word-break: break-all }
+textarea:focus { outline: none; border-color: #1c8cff }
+button { width: 100%; margin-top: 12px; padding: 15px; border: 0; border-radius: 16px; background: #1c8cff; box-shadow: 0 4px 0 #1269c7; color: #fff; font: 700 18px system-ui, sans-serif; cursor: pointer }
+button:active { transform: translateY(3px); box-shadow: 0 1px 0 #1269c7 }
+button:disabled { opacity: .5 }
+button.alt { background: #fff; color: #1c8cff; border: 2px solid #d5dfee; box-shadow: 0 4px 0 #d5dfee }
+button.alt:active { box-shadow: 0 1px 0 #d5dfee }
+[hidden] { display: none !important }
+#cam { position: fixed; inset: 0; z-index: 9; display: grid; place-items: center; align-content: center; padding: 20px; background: #f4f7fb }
+#view { position: relative; width: min(420px, 100%); aspect-ratio: 1; border-radius: 22px; overflow: hidden; background: #000 }
+#view video { width: 100%; height: 100%; object-fit: cover; display: block }
+#view i { position: absolute; inset: 14%; border: 4px solid #1c8cff; border-radius: 18px; box-shadow: 0 0 0 999px rgba(0, 0, 0, .35) }
+#cam button { max-width: 420px }
+p { min-height: 1.45em; margin: 14px 0 0; font-weight: 600; color: #d02c3c }
+</style>
+</head>
+<body>
+<main>
+  <img src="icons/icon-192.png" alt="" />
+  <h1>PhyX</h1>
+  <button id="scan" type="button" hidden>QR-Code scannen</button>
+  <button id="photo" type="button" class="alt">QR-Code aus Foto</button>
+  <input id="file" type="file" accept="image/*" hidden />
+  <form id="f">
+    <textarea id="t" rows="4" aria-label="Token" placeholder="Token einfügen" spellcheck="false" autocapitalize="off" autocomplete="off"></textarea>
+    <button id="b">Öffnen</button>
+  </form>
+  <p id="m" role="alert"></p>
+</main>
+<div id="cam" role="dialog" aria-label="QR-Code scannen" hidden>
+  <div id="view"><video id="v" playsinline muted></video><i></i></div>
+  <button id="x" type="button" class="alt">Abbrechen</button>
+</div>
+<script>
+const KEY_ID = '938dd9aec87a28d0'
+const $ = (id) => document.getElementById(id)
+const say = (t) => { $('m').textContent = t }
+const unb64 = (s) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0))
+const sha = async (label, raw) => new Uint8Array(await crypto.subtle.digest('SHA-256', new Uint8Array([...new TextEncoder().encode(label), ...raw])))
+const db = () => new Promise((ok, no) => {
+  const r = indexedDB.open('phyx-lock', 1)
+  r.onupgradeneeded = () => r.result.createObjectStore('keys')
+  r.onsuccess = () => ok(r.result)
+  r.onerror = () => no(r.error)
+})
+async function store(mode, fn) {
+  const d = await db()
+  try {
+    return await new Promise((ok, no) => {
+      const tx = d.transaction('keys', mode), q = fn(tx.objectStore('keys'))
+      tx.oncomplete = () => ok(q.result)
+      tx.onerror = tx.onabort = () => no(tx.error)
+    })
+  } finally { d.close() }
+}
+async function start() {
+  await navigator.serviceWorker.register('sw.js')
+  await navigator.serviceWorker.ready
+  // Schutz vor einer Endlosschleife, falls der Service Worker nicht übernimmt
+  const n = Number(sessionStorage.getItem('phyx-lock-try') || 0)
+  if (n >= 3) { sessionStorage.removeItem('phyx-lock-try'); throw new Error('PhyX konnte nicht starten. Bitte die Seite neu laden.') }
+  sessionStorage.setItem('phyx-lock-try', String(n + 1))
+  location.reload()
+}
+async function unlock(text) {
+  const m = String(text).replace(/\s+/g, '').match(/PHYXT1\.([\w-]+)\.([\w-]+)(?:\.([\w-]{43}))?/)
+  if (!m) throw new Error('Das ist kein PhyX-Token.')
+  if (!m[3]) throw new Error('Dieser Token ist zu alt oder unvollständig. Du brauchst einen neuen.')
+  const raw = unb64(m[3])
+  const id = Array.from(await sha('id', raw), (b) => b.toString(16).padStart(2, '0')).join('').slice(0, 16)
+  if (id !== KEY_ID) throw new Error('Dieser Token passt nicht mehr. Du brauchst einen neuen.')
+  let p
+  try { p = JSON.parse(new TextDecoder().decode(unb64(m[1]))) } catch { throw new Error('Dieser Token ist beschädigt.') }
+  if (p.e && p.e * 1000 <= Date.now()) throw new Error('Dieser Token ist abgelaufen.')
+  const keys = {
+    aes: await crypto.subtle.importKey('raw', await sha('aes', raw), 'AES-GCM', false, ['decrypt']),
+    name: await crypto.subtle.importKey('raw', await sha('name', raw), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']),
+  }
+  await store('readwrite', (s) => s.put(keys, KEY_ID))
+  // die App selbst prüft danach Unterschrift und Ablauf und merkt sich den Token
+  history.replaceState(null, '', location.pathname + '#/zugang?t=' + m[0])
+  await start()
+}
+const lock = (on) => { for (const id of ['b', 'scan', 'photo']) $(id).disabled = on }
+async function run(fn) {
+  lock(true)
+  say('')
+  try { await fn() } catch (e) { say(e.message || 'Das hat nicht geklappt.'); lock(false) }
+}
+// --- QR-Code: Kamera oder Foto (qr.js = jsQR, wird erst beim Antippen geladen) ---
+let reader = null
+const loadReader = () => (reader ||= new Promise((ok, no) => {
+  const s = document.createElement('script')
+  s.src = 'qr.js'
+  s.onload = () => ok(window.jsQR)
+  s.onerror = () => { reader = null; s.remove(); no(new Error('Der QR-Leser ließ sich nicht laden. Bist du online?')) }
+  document.head.append(s)
+}))
+const cv = document.createElement('canvas'), cx = cv.getContext('2d', { willReadFrequently: true })
+function read(jsQR, src, w, h, max) {
+  const k = Math.min(1, max / Math.max(w, h))
+  cv.width = Math.round(w * k)
+  cv.height = Math.round(h * k)
+  cx.drawImage(src, 0, 0, cv.width, cv.height)
+  const c = jsQR(cx.getImageData(0, 0, cv.width, cv.height).data, cv.width, cv.height)
+  return c ? c.data : ''
+}
+let camRun = 0, stream = null
+function stopCam() {
+  camRun++
+  if (stream) stream.getTracks().forEach((t) => t.stop())
+  stream = null
+  $('cam').hidden = true
+}
+async function scan() {
+  const my = ++camRun
+  say('')
+  $('cam').hidden = false
+  try {
+    const jsQR = await loadReader()
+    const s = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' }, audio: false })
+    if (my !== camRun) return s.getTracks().forEach((t) => t.stop()) // inzwischen abgebrochen
+    stream = s
+    const v = $('v')
+    v.srcObject = s
+    await v.play()
+    const tick = () => {
+      if (my !== camRun) return
+      const text = v.readyState >= 2 && v.videoWidth ? read(jsQR, v, v.videoWidth, v.videoHeight, 720) : ''
+      if (!text) return setTimeout(tick, 150)
+      stopCam()
+      run(() => unlock(text))
+    }
+    tick()
+  } catch (e) {
+    if (my !== camRun) return
+    stopCam()
+    say(e.name === 'NotAllowedError' ? 'Kein Zugriff auf die Kamera. Erlaube ihn oder nimm ein Foto des QR-Codes.' : e.name && e.name !== 'Error' ? 'Die Kamera ließ sich nicht starten. Nimm ein Foto des QR-Codes.' : e.message)
+  }
+}
+async function photo(file) {
+  const jsQR = await loadReader()
+  let img
+  try { img = await createImageBitmap(file) } catch { throw new Error('Das Bild ließ sich nicht lesen.') }
+  const text = read(jsQR, img, img.width, img.height, 1000) || read(jsQR, img, img.width, img.height, 2000)
+  if (!text) throw new Error('Auf dem Bild wurde kein QR-Code gefunden.')
+  await unlock(text)
+}
+$('scan').hidden = !(navigator.mediaDevices && navigator.mediaDevices.getUserMedia)
+$('scan').onclick = scan
+$('x').onclick = stopCam
+$('photo').onclick = () => $('file').click()
+$('file').onchange = (e) => { const f = e.target.files[0]; e.target.value = ''; if (f) run(() => photo(f)) }
+$('f').onsubmit = (e) => { e.preventDefault(); run(() => unlock($('t').value)) }
+if (!('serviceWorker' in navigator) || !window.indexedDB || !window.crypto?.subtle || !window.DecompressionStream) {
+  say('Dieser Browser kann PhyX nicht öffnen. Bitte einen aktuellen Browser nehmen (kein privates Fenster).')
+  lock(true)
+} else run(async () => {
+  if (location.hash.includes('PHYXT1.')) return unlock(decodeURIComponent(location.hash))
+  if (await store('readonly', (s) => s.get(KEY_ID))) return start()
+  lock(false)
+})
+// Link bei schon offener Seite: nur das # ändert sich
+addEventListener('hashchange', () => { if (location.hash.includes('PHYXT1.')) run(() => unlock(decodeURIComponent(location.hash))) })
+</script>
+</body>
+</html>
